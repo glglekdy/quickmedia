@@ -1,0 +1,3 @@
+[target.x86_64-pc-windows-msvc]
+# 다른 Windows PC 에 VC++ 재배포 패키지가 없어도 바로 실행되게 정적 CRT 로 묶는다.
+rustflags = ["-C", "target-feature=+crt-static"]

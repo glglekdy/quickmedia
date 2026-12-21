@@ -51,9 +51,9 @@ pub fn works(exe: &Path, group: &KillGroup) -> bool {
     }
 }
 
-/// 쓸 ffmpeg 가 든 폴더. `own` 은 앱이 둔 곳(설치 폴더, 받아 둔 곳)이라 있기만 하면 쓴다.
+/// 쓸 ffmpeg 가 든 폴더. `own` 은 앱이 둔 곳(설치 폴더, 받아 둔 곳)이라 비어 있지 않기만 하면 쓴다.
 pub fn locate(own: &[PathBuf], path: Option<&OsStr>, group: &KillGroup) -> Option<PathBuf> {
-    if let Some(dir) = own.iter().find(|dir| dir.join(EXE).is_file()) {
+    if let Some(dir) = own.iter().find(|dir| dir.join(EXE).metadata().is_ok_and(|m| m.is_file() && m.len() > 0)) {
         return Some(dir.clone());
     }
     dirs_on_path(path?).into_iter().find(|dir| works(&dir.join(EXE), group))
@@ -181,7 +181,9 @@ mod tests {
         std::fs::write(sys.join("ffmpeg.exe"), "not an exe").unwrap();
         assert_eq!(locate(&own, Some(sys.as_os_str()), &group), None);
         assert_eq!(locate(&own, None, &group), None);
-        // 앱이 둔 것은 돌려 보지 않고 쓴다. 설치 폴더가 먼저.
+        // 앱이 둔 것도 0바이트면 무시하고, 비어 있지 않으면 돌려 보지 않고 쓴다. 설치 폴더가 먼저.
+        std::fs::write(bin.join("ffmpeg.exe"), "").unwrap();
+        assert_eq!(locate(&own, Some(sys.as_os_str()), &group), None);
         std::fs::write(bin.join("ffmpeg.exe"), "x").unwrap();
         assert_eq!(locate(&own, Some(sys.as_os_str()), &group), Some(bin.clone()));
         std::fs::write(install.join("ffmpeg.exe"), "x").unwrap();

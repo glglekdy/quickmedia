@@ -250,12 +250,49 @@ fn known_errors() -> [(&'static [&'static str], &'static str); 6] {
     ]
 }
 
-fn update_hint() -> &'static str {
+pub(crate) fn update_hint() -> &'static str {
     crate::lang::tr(" · 설정 → 업데이트에서 yt-dlp를 갱신하세요", " · Update yt-dlp in Settings → Update")
+}
+
+/// PyInstaller 부트로더·DLL·임시 폴더 오류처럼 다시 띄우면 풀릴 수 있는 시작 실패인지.
+pub fn is_loader_error(stderr: &str) -> bool {
+    let low = stderr.to_lowercase();
+    [
+        "[pyi-",
+        "failed to extract",
+        "could not create temporary directory",
+        "could not load pyinstaller",
+        "error loading python dll",
+        "failed to load dynlib",
+        "failed to execute script",
+        "failed to create temp",
+        "pyinstaller",
+    ]
+    .iter()
+    .any(|n| low.contains(n))
+}
+
+/// 다시 시도할 만한 실패인지(시작 실패 또는 아무 출력 없는 비정상 종료).
+pub fn is_retryable_stderr(stderr: &str) -> bool {
+    let trimmed = stderr.trim();
+    trimmed.is_empty() || is_loader_error(trimmed)
+}
+
+fn format_exit_code(code: i32) -> String {
+    if code < 0 || (code as u32) >= 0xC000_0000 {
+        format!("0x{:08X}", code as u32)
+    } else {
+        code.to_string()
+    }
 }
 
 /// yt-dlp 의 오류 출력을 화면에 보일 문구로.
 pub fn friendly_error(stderr: &str) -> String {
+    friendly_error_with_code(stderr, None)
+}
+
+/// 종료 코드까지 받아, stderr 가 비었을 때도 원인을 가늠할 수 있게 한다.
+pub fn friendly_error_with_code(stderr: &str, exit_code: Option<i32>) -> String {
     let errors: Vec<&str> = stderr.lines().map(str::trim).filter(|l| l.starts_with("ERROR:")).collect();
     let all = if errors.is_empty() { stderr.trim().to_string() } else { errors.join("\n") };
     let low = all.to_lowercase();
@@ -267,10 +304,21 @@ pub fn friendly_error(stderr: &str) -> String {
             return message.to_string();
         }
     }
+    if is_loader_error(&all) {
+        return crate::lang::tr(
+            "yt-dlp 실행 준비 실패. 다시 시도하거나 백신 차단을 확인하세요",
+            "yt-dlp failed to start. Try again or check if antivirus blocked it",
+        )
+        .to_string();
+    }
     let hint = update_hint();
     let last = errors.last().copied().unwrap_or_else(|| all.lines().last().unwrap_or(""));
     let short: String = last.replace("ERROR: ", "").chars().take(160).collect();
     if short.trim().is_empty() {
+        if let Some(code) = exit_code {
+            let label = format_exit_code(code);
+            return crate::trf!("알 수 없는 오류 (종료 코드 {label}){hint}", "Unknown error (exit code {label}){hint}");
+        }
         return crate::trf!("알 수 없는 오류{hint}", "Unknown error{hint}");
     }
     format!("{short}{hint}")
@@ -327,6 +375,31 @@ mod tests {
         assert_eq!(text.chars().take_while(|c| *c == '가').count(), 160);
         // 오류 줄이 없으면 글 전체의 끝을 쓴다. 비어 있어도 문구는 있다.
         assert!(friendly_error("").starts_with("알 수 없는 오류"));
+    }
+
+    #[test]
+    fn loader_errors_and_exit_codes_are_clear() {
+        assert!(is_loader_error("[PYI-1234:ERROR] Failed to extract script"));
+        assert!(is_loader_error("Error loading Python DLL 'python312.dll'"));
+        assert!(is_loader_error("Could not create temporary directory!"));
+        assert!(!is_loader_error("ERROR: Video unavailable"));
+        assert!(is_retryable_stderr(""));
+        assert!(is_retryable_stderr("   \n"));
+        assert!(is_retryable_stderr("Failed to extract archive"));
+        assert!(!is_retryable_stderr("ERROR: Unsupported URL: https://x"));
+
+        assert_eq!(
+            friendly_error_with_code("[PYI-1:ERROR] Failed to extract", Some(1)),
+            "yt-dlp 실행 준비 실패. 다시 시도하거나 백신 차단을 확인하세요"
+        );
+        assert_eq!(
+            friendly_error_with_code("", Some(1)),
+            "알 수 없는 오류 (종료 코드 1) · 설정 → 업데이트에서 yt-dlp를 갱신하세요"
+        );
+        assert_eq!(
+            friendly_error_with_code("", Some(0xC000_0142u32 as i32)),
+            "알 수 없는 오류 (종료 코드 0xC0000142) · 설정 → 업데이트에서 yt-dlp를 갱신하세요"
+        );
     }
 
     #[test]

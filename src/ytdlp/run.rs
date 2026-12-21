@@ -1,16 +1,23 @@
 //! 다운로드 한 건. 재생목록이면 항목만 펼쳐 알리고 끝난다.
 
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::parse::{
-    archive_ids, final_ext, friendly_error, numbered_template, parse_line, parse_probe, Line, PlaylistEntry, Probe,
-    ProgressMeter, PRINT_ARGS, PROBE_ARGS,
+    archive_ids, final_ext, friendly_error_with_code, is_retryable_stderr, numbered_template, parse_line, parse_probe,
+    update_hint, Line, PlaylistEntry, Probe, ProgressMeter, PRINT_ARGS, PROBE_ARGS,
 };
 use super::process::{drain_stderr, run, KillGroup};
 use crate::options::{full_args, split_extra, AppSettings, DownloadOptions, PlaylistContext};
+
+/// 영상 정보 조회 제한 시간. 넘기면 멈춘 것으로 보고 작업 슬롯을 돌려준다.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(60);
+/// 일시적인 yt-dlp 로딩 실패 시 한 번 다시 시도하기 전 대기 시간.
+const RETRY_DELAY: Duration = Duration::from_millis(500);
+/// 진단 로그 최대 크기. 넘기면 비우고 새로 쓴다.
+const MAX_LOG_BYTES: u64 = 256 * 1024;
 
 /// 실행 파일 위치.
 #[derive(Clone, Debug)]
@@ -51,6 +58,39 @@ pub enum Event {
 
 fn missing() -> &'static str {
     crate::lang::tr("yt-dlp를 찾을 수 없음. 앱을 다시 설치하세요", "yt-dlp not found. Reinstall the app")
+}
+
+fn timed_out() -> &'static str {
+    crate::lang::tr("영상 정보 확인 시간 초과. 다시 시도하세요", "Timed out loading video info. Try again")
+}
+
+fn spawn_error_message(err: &std::io::Error) -> String {
+    if err.kind() == ErrorKind::NotFound {
+        return missing().into();
+    }
+    let detail = err.to_string();
+    crate::trf!("yt-dlp 실행 실패 ({detail})", "Couldn't run yt-dlp ({detail})")
+}
+
+/// 실패·재시도만 `%APPDATA%\QuickMedia\ytdlp.log` 에 남긴다. 쿠키·프록시·원본 링크 쿼리는 쓰지 않는다.
+fn log_failure(phase: &str, ytdlp: &Path, url: &str, attempt: u8, detail: &str) {
+    let base = crate::app_info::data_dir();
+    let dir = if cfg!(debug_assertions) { base.with_file_name(format!("{}-dev", crate::app_info::NAME)) } else { base };
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let path = dir.join("ytdlp.log");
+    let too_big = std::fs::metadata(&path).is_ok_and(|m| m.len() > MAX_LOG_BYTES);
+    let mut file = match std::fs::OpenOptions::new().create(true).write(true).truncate(too_big).append(!too_big).open(&path) {
+        Ok(f) => f,
+        Err(_) => return,
+    };
+    let ts = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let host = crate::site::domain_of(url);
+    let exe = ytdlp.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+    let clean = detail.replace(['\r', '\n'], " ");
+    let snippet: String = clean.chars().take(400).collect();
+    let _ = writeln!(file, "[{ts}] {phase} attempt={attempt} exe={exe} host={host} {snippet}");
 }
 
 /// 한 건을 끝까지 돌린다. 마지막 이벤트는 `Done`/`Skipped`/`Failed`/`Expanded` 중 하나다.
@@ -95,6 +135,7 @@ fn recorded(archive: &Path) -> std::collections::HashSet<String> {
 }
 
 /// 제목·사이트·재생목록 여부를 알아본다. 받은 기록은 넘기지 않고 직접 대조해 건너뛴 개수를 센다.
+/// yt-dlp(PyInstaller)가 일시적으로 로딩에 실패하면 한 번 다시 시도한다.
 fn probe(spec: &JobSpec, tools: &Tools, group: &KillGroup, args: &[String]) -> Result<Probe, String> {
     let mut probe_args: Vec<&str> = Vec::new();
     let mut skip = false;
@@ -107,54 +148,127 @@ fn probe(spec: &JobSpec, tools: &Tools, group: &KillGroup, args: &[String]) -> R
             probe_args.push(arg);
         }
     }
-    let mut cmd = Command::new(&tools.ytdlp);
-    cmd.args(&probe_args).args(PROBE_ARGS).arg("--").arg(&spec.url);
-    let out = match run(group, &mut cmd, None) {
-        Ok(Some(out)) => out,
-        _ => return Err(missing().into()),
-    };
     let ids = if spec.opts.skip_archived { recorded(&spec.archive) } else { Default::default() };
-    match parse_probe(&out.stdout, &spec.url, &|id| ids.contains(id)) {
-        Ok(found) if out.success => Ok(found),
-        _ => Err(friendly_error(&out.stderr)),
-    }
-}
-
-fn download(spec: &JobSpec, tools: &Tools, group: &KillGroup, args: Vec<String>, emit: &dyn Fn(Event)) -> Event {
-    let mut cmd = Command::new(&tools.ytdlp);
-    cmd.args(&args).args(PRINT_ARGS);
-    if let Some(dir) = &tools.ffmpeg_dir {
-        cmd.arg("--ffmpeg-location").arg(dir);
-    }
-    cmd.arg("--").arg(&spec.url);
-    let Ok(mut child) = group.spawn(&mut cmd) else {
-        return Event::Failed(missing().into());
-    };
-    let stderr = drain_stderr(&mut child);
-    let mut meter = ProgressMeter::new();
-    let mut file = None;
-    if let Some(stdout) = child.stdout.take() {
-        let mut reader = BufReader::new(stdout);
-        let mut bytes = Vec::new();
-        while matches!(reader.read_until(b'\n', &mut bytes), Ok(n) if n > 0) {
-            let line = parse_line(&String::from_utf8_lossy(&bytes));
-            bytes.clear();
-            if let Line::File(path) = &line {
-                file = Some(path.clone());
+    for attempt in 1..=2u8 {
+        let mut cmd = Command::new(&tools.ytdlp);
+        cmd.args(&probe_args).args(PROBE_ARGS).arg("--").arg(&spec.url);
+        let out = match run(group, &mut cmd, Some(PROBE_TIMEOUT)) {
+            Ok(Some(out)) => out,
+            Ok(None) => {
+                log_failure("probe", &tools.ytdlp, &spec.url, attempt, "timeout");
+                return Err(timed_out().into());
             }
-            if let Some((pct, status)) = meter.on_line(&line, Instant::now()) {
-                emit(Event::Progress(pct, status));
+            Err(err) => {
+                log_failure("probe", &tools.ytdlp, &spec.url, attempt, &format!("spawn_err={err}"));
+                if attempt == 1 && err.kind() != ErrorKind::NotFound {
+                    std::thread::sleep(RETRY_DELAY);
+                    continue;
+                }
+                return Err(spawn_error_message(&err));
+            }
+        };
+        match parse_probe(&out.stdout, &spec.url, &|id| ids.contains(id)) {
+            Ok(found) if out.success => return Ok(found),
+            Err(parse_err) if out.success => {
+                log_failure(
+                    "probe",
+                    &tools.ytdlp,
+                    &spec.url,
+                    attempt,
+                    &format!("parse_err={parse_err} out_len={} stderr={}", out.stdout.len(), out.stderr.trim()),
+                );
+                if attempt == 1 {
+                    std::thread::sleep(RETRY_DELAY);
+                    continue;
+                }
+                return if out.stderr.trim().is_empty() {
+                    Err(format!("{parse_err}{}", update_hint()))
+                } else {
+                    Err(friendly_error_with_code(&out.stderr, out.exit_code))
+                };
+            }
+            _ => {
+                log_failure(
+                    "probe",
+                    &tools.ytdlp,
+                    &spec.url,
+                    attempt,
+                    &format!("exit={:?} out_len={} stderr={}", out.exit_code, out.stdout.len(), out.stderr.trim()),
+                );
+                if attempt == 1 && is_retryable_stderr(&out.stderr) {
+                    std::thread::sleep(RETRY_DELAY);
+                    continue;
+                }
+                return Err(friendly_error_with_code(&out.stderr, out.exit_code));
             }
         }
     }
-    let success = child.wait().map(|s| s.success()).unwrap_or(false);
-    let stderr = stderr.join().unwrap_or_default();
-    match (success, file) {
-        (true, Some(path)) => Event::Done(path),
-        // 받은 기록에 있거나 고급 옵션 때문에 받지 않았다
-        (true, None) => Event::Skipped,
-        (false, _) => Event::Failed(friendly_error(&stderr)),
+    Err(missing().into())
+}
+
+fn download(spec: &JobSpec, tools: &Tools, group: &KillGroup, args: Vec<String>, emit: &dyn Fn(Event)) -> Event {
+    for attempt in 1..=2u8 {
+        let mut cmd = Command::new(&tools.ytdlp);
+        cmd.args(&args).args(PRINT_ARGS);
+        if let Some(dir) = &tools.ffmpeg_dir {
+            cmd.arg("--ffmpeg-location").arg(dir);
+        }
+        cmd.arg("--").arg(&spec.url);
+        let mut child = match group.spawn(&mut cmd) {
+            Ok(child) => child,
+            Err(err) => {
+                log_failure("download", &tools.ytdlp, &spec.url, attempt, &format!("spawn_err={err}"));
+                if attempt == 1 && err.kind() != ErrorKind::NotFound {
+                    std::thread::sleep(RETRY_DELAY);
+                    continue;
+                }
+                return Event::Failed(spawn_error_message(&err));
+            }
+        };
+        let stderr = drain_stderr(&mut child);
+        let mut meter = ProgressMeter::new();
+        let mut file = None;
+        let mut saw_output = false;
+        if let Some(stdout) = child.stdout.take() {
+            let mut reader = BufReader::new(stdout);
+            let mut bytes = Vec::new();
+            while matches!(reader.read_until(b'\n', &mut bytes), Ok(n) if n > 0) {
+                saw_output = true;
+                let line = parse_line(&String::from_utf8_lossy(&bytes));
+                bytes.clear();
+                if let Line::File(path) = &line {
+                    file = Some(path.clone());
+                }
+                if let Some((pct, status)) = meter.on_line(&line, Instant::now()) {
+                    emit(Event::Progress(pct, status));
+                }
+            }
+        }
+        let status = child.wait().ok();
+        let success = status.as_ref().is_some_and(|s| s.success());
+        let exit_code = status.and_then(|s| s.code());
+        let stderr = stderr.join().unwrap_or_default();
+        if !success {
+            log_failure(
+                "download",
+                &tools.ytdlp,
+                &spec.url,
+                attempt,
+                &format!("exit={exit_code:?} saw_output={saw_output} stderr={}", stderr.trim()),
+            );
+            if attempt == 1 && !saw_output && is_retryable_stderr(&stderr) {
+                std::thread::sleep(RETRY_DELAY);
+                continue;
+            }
+        }
+        return match (success, file) {
+            (true, Some(path)) => Event::Done(path),
+            // 받은 기록에 있거나 고급 옵션 때문에 받지 않았다
+            (true, None) => Event::Skipped,
+            (false, _) => Event::Failed(friendly_error_with_code(&stderr, exit_code)),
+        };
     }
+    Event::Failed(missing().into())
 }
 
 /// 고급 옵션을 yt-dlp 로 확인한다. 링크 없이 돌리면 옵션이 맞을 때 "링크가 없다" 는 오류만 난다.

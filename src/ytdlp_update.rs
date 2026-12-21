@@ -70,7 +70,11 @@ pub fn locate(install_dir: &Path, bin_dir: &Path, kv: &mut dyn KeyValue, group: 
     for entry in std::fs::read_dir(bin_dir).into_iter().flatten().flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         if let Some(version) = version_of_file(&name) {
-            updates.push(Candidate { path: entry.path(), version });
+            if entry.metadata().is_ok_and(|m| m.is_file() && m.len() > 0) {
+                updates.push(Candidate { path: entry.path(), version });
+            } else {
+                let _ = std::fs::remove_file(entry.path());
+            }
         } else if name.starts_with("yt-dlp-") && name.ends_with(".part") {
             let _ = std::fs::remove_file(entry.path());
         }
@@ -153,8 +157,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         let (install, bin) = (root.join("app"), root.join("bin"));
         std::fs::create_dir_all(&bin).unwrap();
-        for name in ["yt-dlp-2026.09.01.exe", "yt-dlp-2026.11.05.exe", "yt-dlp-2026.12.01.exe.part", "notes.txt"] {
-            std::fs::write(bin.join(name), "x").unwrap();
+        for name in ["yt-dlp-2026.09.01.exe", "yt-dlp-2026.11.05.exe", "yt-dlp-2026.12.01.exe.part", "yt-dlp-2026.12.02.exe", "notes.txt"] {
+            let body = if name == "yt-dlp-2026.12.02.exe" { "" } else { "x" };
+            std::fs::write(bin.join(name), body).unwrap();
         }
         let group = KillGroup::new().unwrap();
         let mut kv = MemoryStore::default();
