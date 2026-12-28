@@ -12,6 +12,7 @@ use crate::options::DownloadOptions;
 ///
 /// - `QMN|243+251`: 받을 스트림(형식 ID). 받기 직전에 한 번.
 /// - `QMP|<형식 ID>|<받은 바이트>|<전체>|<추정 전체>|<속도>`: 진행률. 자막은 형식 ID 가 `NA` 다.
+/// - `QMS|<시작>|<끝>|<영상 길이>`: 받을 구간(초). 구간을 고르지 않았으면 시작·끝이 `NA` 다.
 /// - `QMF|<경로>`: 병합·변환을 마친 최종 파일.
 pub const PRINT_ARGS: &[&str] = &[
     "--newline",
@@ -23,6 +24,8 @@ pub const PRINT_ARGS: &[&str] = &[
     "download:QMP|%(info.format_id)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress._speed_str)s",
     "--print",
     "before_dl:QMN|%(format_id)s",
+    "--print",
+    "before_dl:QMS|%(section_start)s|%(section_end)s|%(duration)s",
     "--print",
     "after_move:QMF|%(filepath)s",
     "--no-simulate",
@@ -142,6 +145,12 @@ pub enum Line {
     /// 받을 스트림의 형식 ID 들.
     Parts(Vec<String>),
     Progress { format: String, done: u64, total: Option<u64>, speed: String },
+    /// ffmpeg 가 만들 길이(초). 모르면 `None`.
+    Length(Option<f64>),
+    /// ffmpeg 가 지금까지 만든 길이(초).
+    FfmpegTime(f64),
+    /// ffmpeg 의 처리 속도. 예: `1.5x`
+    FfmpegSpeed(String),
     /// 최종 파일 경로.
     File(String),
     Other,
@@ -155,6 +164,18 @@ pub fn parse_line(line: &str) -> Line {
     }
     if let Some(path) = line.strip_prefix("QMF|") {
         return if path.is_empty() { Line::Other } else { Line::File(path.to_string()) };
+    }
+    if let Some(rest) = line.strip_prefix("QMS|") {
+        let mut fields = rest.split('|').map(|f| f.trim().parse::<f64>().ok().filter(|n| n.is_finite()));
+        let (start, end, duration) = (fields.next().flatten(), fields.next().flatten(), fields.next().flatten());
+        return Line::Length(end.or(duration).map(|end| end - start.unwrap_or(0.0)).filter(|n| *n > 0.0));
+    }
+    if let Some(us) = line.strip_prefix("out_time_us=") {
+        return us.trim().parse::<f64>().map_or(Line::Other, |us| Line::FfmpegTime(us.max(0.0) / 1e6));
+    }
+    if let Some(speed) = line.strip_prefix("speed=") {
+        let speed = speed.trim();
+        return if speed.is_empty() || speed == "N/A" { Line::Other } else { Line::FfmpegSpeed(speed.to_string()) };
     }
     if let Some(rest) = line.strip_prefix("QMP|") {
         let fields: Vec<&str> = rest.splitn(5, '|').collect();
@@ -174,6 +195,9 @@ pub fn parse_line(line: &str) -> Line {
 /// 영상·음성을 따로 받으면 스트림이 여러 개다. 전체를 하나의 진행률로 합친다.
 pub struct ProgressMeter {
     parts: Vec<String>,
+    /// ffmpeg 가 만들 길이(초)와 마지막으로 알려 온 속도.
+    length: Option<f64>,
+    ffmpeg_speed: String,
     last_pct: f32,
     last_emit: Option<Instant>,
     finishing: bool,
@@ -187,7 +211,7 @@ impl Default for ProgressMeter {
 
 impl ProgressMeter {
     pub fn new() -> Self {
-        Self { parts: Vec::new(), last_pct: 0.0, last_emit: None, finishing: false }
+        Self { parts: Vec::new(), length: None, ffmpeg_speed: String::new(), last_pct: 0.0, last_emit: None, finishing: false }
     }
 
     /// 화면에 알릴 (퍼센트, 상태 문구). 알릴 게 없으면 `None`.
@@ -195,7 +219,31 @@ impl ProgressMeter {
         match line {
             Line::Parts(parts) => {
                 self.parts = parts.clone();
+                // 진행률을 알 수 없는 받기도 "정보 불러오는 중" 에 머물지 않게 시작을 알린다
+                Some((self.last_pct, downloading("")))
+            }
+            Line::Length(length) => {
+                self.length = *length;
                 None
+            }
+            Line::FfmpegSpeed(speed) => {
+                self.ffmpeg_speed = speed.clone();
+                None
+            }
+            Line::FfmpegTime(done) => {
+                if self.finishing {
+                    return None;
+                }
+                // 영상·음성을 따로 돌릴 수도 있어 끝은 yt-dlp 가 알려 줄 때까지 기다린다
+                let pct = self.length.map_or(0.0, |len| (done / len * 100.0).min(99.0) as f32);
+                let status = downloading(&self.ffmpeg_speed);
+                self.report(pct, status, now)
+            }
+            // 여러 스트림을 ffmpeg 가 한 번에 받으면 형식 ID 가 합쳐진 채로 끝을 알린다
+            Line::Progress { format, done, total: Some(total), .. }
+                if !self.finishing && self.parts.len() > 1 && *format == self.parts.join("+") && done >= total =>
+            {
+                Some(self.finish())
             }
             Line::Progress { format, done, total, speed } => {
                 // 자막처럼 스트림 목록에 없는 것은 세지 않는다
@@ -206,32 +254,48 @@ impl ProgressMeter {
                 }
                 let count = self.parts.len();
                 if index == count - 1 && *done >= total {
-                    self.finishing = true;
-                    self.last_pct = 100.0;
-                    return Some((100.0, crate::lang::tr("파일 정리 중…", "Finishing up…").to_string()));
+                    return Some(self.finish());
                 }
                 let frac = (*done as f64 / total as f64).min(1.0);
-                // 크기 추정치가 바뀌어도 뒤로 가지 않게
-                let pct = (((index as f64 + frac) / count as f64 * 100.0) as f32).max(self.last_pct);
-                // 초당 8번까지만 알린다
-                if let Some(last) = self.last_emit {
-                    if now.duration_since(last) < Duration::from_millis(120) && pct - self.last_pct < 5.0 {
-                        return None;
-                    }
-                }
-                self.last_pct = pct;
-                self.last_emit = Some(now);
-                let status = if speed.is_empty() { crate::lang::tr("받는 중", "Downloading").to_string() } else { crate::trf!("받는 중 · {speed}", "Downloading · {speed}") };
-                Some((pct, status))
+                self.report(((index as f64 + frac) / count as f64 * 100.0) as f32, downloading(speed), now)
             }
             _ => None,
         }
     }
+
+    fn report(&mut self, pct: f32, status: String, now: Instant) -> Option<(f32, String)> {
+        // 크기 추정치가 바뀌어도 뒤로 가지 않게
+        let pct = pct.max(self.last_pct);
+        // 초당 8번까지만 알린다
+        if let Some(last) = self.last_emit {
+            if now.duration_since(last) < Duration::from_millis(120) && pct - self.last_pct < 5.0 {
+                return None;
+            }
+        }
+        self.last_pct = pct;
+        self.last_emit = Some(now);
+        Some((pct, status))
+    }
+
+    fn finish(&mut self) -> (f32, String) {
+        self.finishing = true;
+        self.last_pct = 100.0;
+        (100.0, crate::lang::tr("파일 정리 중…", "Finishing up…").to_string())
+    }
+}
+
+fn downloading(speed: &str) -> String {
+    if speed.is_empty() {
+        crate::lang::tr("받는 중", "Downloading").to_string()
+    } else {
+        crate::trf!("받는 중 · {speed}", "Downloading · {speed}")
+    }
 }
 
 /// 위에서부터 맞춰 본다. 쿠키 실패 메시지에도 "Sign in" 이 섞일 수 있어 쿠키가 먼저다.
-fn known_errors() -> [(&'static [&'static str], &'static str); 6] {
+fn known_errors() -> [(&'static [&'static str], &'static str); 7] {
     [
+        (&["drm protect"], crate::lang::tr("DRM으로 보호되어 받을 수 없음", "DRM-protected, can't be downloaded")),
         (&["unsupported url", "is not a valid url"], crate::lang::tr("지원하지 않는 링크", "Unsupported link")),
         (
             &["cookies database", "failed to decrypt", "cookie database"],
@@ -346,6 +410,8 @@ mod tests {
         let net = "인터넷 연결이나 프록시 설정을 확인하세요";
         let cases = [
             ("ERROR: Unsupported URL: https://x", "지원하지 않는 링크"),
+            ("ERROR: [DRM] The requested site is known to use DRM protection. It will NOT be supported.", "DRM으로 보호되어 받을 수 없음"),
+            ("ERROR: [x] 1: This video is DRM protected", "DRM으로 보호되어 받을 수 없음"),
             ("ERROR: could not find chrome cookies database in ...", cookies),
             ("ERROR: Could not copy Chrome cookie database. See ...", cookies),
             ("ERROR: Failed to decrypt with DPAPI", cookies),
@@ -569,7 +635,8 @@ mod tests {
         assert!(updates.windows(2).all(|w| w[0].0 <= w[1].0), "{updates:?}");
         assert_eq!(updates.last().unwrap(), &(100.0, "파일 정리 중…".to_string()));
         assert_eq!(updates.iter().filter(|u| u.1 == "파일 정리 중…").count(), 1);
-        assert!(updates[0].1.starts_with("받는 중 · ") && updates[0].1.ends_with("B/s"));
+        assert_eq!(updates[0], (0.0, "받는 중".to_string()));
+        assert!(updates[1].1.starts_with("받는 중 · ") && updates[1].1.ends_with("B/s"));
         // 첫 스트림만으로는 절반을 넘지 않는다
         let first_half = updates.iter().take_while(|u| u.0 <= 50.0).count();
         assert!(first_half >= 3, "{updates:?}");
@@ -578,9 +645,9 @@ mod tests {
     }
 
     #[test]
-    fn unknown_size_and_subtitle_lines_are_skipped() {
+    fn unknown_size_and_subtitle_lines_only_show_the_start() {
         let (updates, file) = replay(UNKNOWN);
-        assert!(updates.is_empty(), "{updates:?}");
+        assert_eq!(updates, [(0.0, "받는 중".to_string())]);
         assert_eq!(file.as_deref(), Some("D:\\받기\\라이브.mp4"));
     }
 
@@ -589,7 +656,7 @@ mod tests {
         let mut m = ProgressMeter::new();
         let t = Instant::now();
         let line = |done: u64, total: u64| Line::Progress { format: "18".into(), done, total: Some(total), speed: "1MiB/s".into() };
-        assert_eq!(m.on_line(&Line::Parts(vec!["18".into()]), t), None);
+        assert_eq!(m.on_line(&Line::Parts(vec!["18".into()]), t), Some((0.0, "받는 중".to_string())));
         assert_eq!(m.on_line(&line(10, 100), t), Some((10.0, "받는 중 · 1MiB/s".to_string())));
         // 0.12초 안이고 5%p 미만이면 알리지 않는다
         assert_eq!(m.on_line(&line(12, 100), t + Duration::from_millis(50)), None);
@@ -600,6 +667,29 @@ mod tests {
         // 받은 양이 전체를 넘어도 100 을 넘지 않는다
         assert_eq!(m.on_line(&line(500, 400), t + Duration::from_secs(2)), Some((100.0, "파일 정리 중…".to_string())));
         assert_eq!(m.on_line(&line(500, 400), t + Duration::from_secs(3)), None);
+    }
+
+    #[test]
+    fn section_download_uses_ffmpeg_time() {
+        let (updates, file) = replay(
+            "QMN|395+140\nQMS|5|15|19\nout_time_us=N/A\nspeed=N/A\nout_time_us=2500000\nspeed= 1.5x\nprogress=continue\n\
+             out_time_us=5000000\nspeed= 1.6x\nout_time_us=10000000\nprogress=end\n\
+             QMP|395+140|381181|381181|NA|679.33KiB/s\nQMF|D:\\a.mp4",
+        );
+        let expected = [(0.0, "받는 중"), (25.0, "받는 중"), (50.0, "받는 중 · 1.5x"), (99.0, "받는 중 · 1.6x"), (100.0, "파일 정리 중…")];
+        assert_eq!(updates, expected.map(|(pct, text)| (pct, text.to_string())));
+        assert_eq!(file.as_deref(), Some("D:\\a.mp4"));
+    }
+
+    #[test]
+    fn section_length_from_what_is_known() {
+        assert_eq!(parse_line("QMS|5|15|19"), Line::Length(Some(10.0)));
+        assert_eq!(parse_line("QMS|5|inf|19"), Line::Length(Some(14.0)));
+        assert_eq!(parse_line("QMS|NA|NA|19.5"), Line::Length(Some(19.5)));
+        assert_eq!(parse_line("QMS|NA|NA|NA"), Line::Length(None));
+        // 길이를 모르는 라이브도 받는 중이라고는 보인다
+        let (updates, _) = replay("QMN|96\nQMS|NA|NA|NA\nspeed=1x\nout_time_us=2500000");
+        assert_eq!(updates.last().unwrap(), &(0.0, "받는 중 · 1x".to_string()));
     }
 
     #[test]

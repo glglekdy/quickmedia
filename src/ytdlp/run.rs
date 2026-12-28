@@ -1,8 +1,10 @@
 //! 다운로드 한 건. 재생목록이면 항목만 펼쳐 알리고 끝난다.
 
 use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::parse::{
@@ -10,7 +12,7 @@ use super::parse::{
     update_hint, Line, PlaylistEntry, Probe, ProgressMeter, PRINT_ARGS, PROBE_ARGS,
 };
 use super::process::{drain_stderr, run, KillGroup};
-use crate::options::{full_args, split_extra, AppSettings, DownloadOptions, PlaylistContext};
+use crate::options::{ffmpeg_download_args, full_args, split_extra, AppSettings, DownloadOptions, PlaylistContext};
 
 /// 영상 정보 조회 제한 시간. 넘기면 멈춘 것으로 보고 작업 슬롯을 돌려준다.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -105,6 +107,8 @@ fn job(spec: &JobSpec, tools: &Tools, group: &KillGroup, emit: &dyn Fn(Event)) -
     let archive = spec.archive.to_string_lossy();
     let mut args = full_args(&spec.opts, &spec.settings, &spec.folder, &archive, spec.playlist.as_ref());
 
+    // 다 받을 때까지 쥐고 있는다
+    let mut _claim = None;
     if spec.playlist.is_none() {
         match probe(spec, tools, group, &args) {
             Err(message) => return Event::Failed(message),
@@ -121,7 +125,9 @@ fn job(spec: &JobSpec, tools: &Tools, group: &KillGroup, emit: &dyn Fn(Event)) -
                 if let (false, Some(filename)) = (spec.settings.overwrite, filename) {
                     // 앱이 넣은 첫 -o. 고급 옵션에 -o 가 또 있으면 yt-dlp 는 그쪽을 쓴다.
                     if let Some(i) = args.iter().position(|a| a == "-o") {
-                        args[i + 1] = numbered_template(&args[i + 1], &filename, &final_ext(&spec.opts), &|p| p.exists());
+                        let (template, claim) = claim_name(&args[i + 1], &filename, &final_ext(&spec.opts));
+                        args[i + 1] = template;
+                        _claim = Some(claim);
                     }
                 }
             }
@@ -130,7 +136,44 @@ fn job(spec: &JobSpec, tools: &Tools, group: &KillGroup, emit: &dyn Fn(Event)) -
     download(spec, tools, group, args, emit)
 }
 
-fn recorded(archive: &Path) -> std::collections::HashSet<String> {
+/// 지금 받고 있는 파일들(확장자 없는 경로, 소문자).
+static CLAIMED: Mutex<Option<HashSet<PathBuf>>> = Mutex::new(None);
+
+/// 받는 동안 잡아 둔 파일 이름. 버리면 풀린다.
+struct Claim(PathBuf);
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        if let Some(set) = CLAIMED.lock().unwrap_or_else(PoisonError::into_inner).as_mut() {
+            set.remove(&self.0);
+        }
+    }
+}
+
+fn claim_key(path: &Path) -> PathBuf {
+    path.with_extension("").to_string_lossy().to_lowercase().into()
+}
+
+/// 디스크에 있는 이름뿐 아니라 다른 작업이 받고 있는 이름도 피해 번호를 붙인다.
+/// 그러지 않으면 같은 영상을 함께 받을 때 늦게 끝난 쪽이 먼저 받은 파일을 덮어쓴다.
+fn claim_name(template: &str, filename: &str, final_ext: &str) -> (String, Claim) {
+    let mut guard = CLAIMED.lock().unwrap_or_else(PoisonError::into_inner);
+    let claimed = guard.get_or_insert_with(HashSet::new);
+    // 고른 이름은 마지막으로 비어 있다고 답한 경로다
+    let free = std::cell::RefCell::new(PathBuf::from(filename));
+    let template = numbered_template(template, filename, final_ext, &|p| {
+        let taken = p.exists() || claimed.contains(&claim_key(p));
+        if !taken {
+            *free.borrow_mut() = p.to_path_buf();
+        }
+        taken
+    });
+    let key = claim_key(&free.into_inner());
+    claimed.insert(key.clone());
+    (template, Claim(key))
+}
+
+fn recorded(archive: &Path) -> HashSet<String> {
     archive_ids(&std::fs::read_to_string(archive).unwrap_or_default())
 }
 
@@ -209,7 +252,7 @@ fn probe(spec: &JobSpec, tools: &Tools, group: &KillGroup, args: &[String]) -> R
 fn download(spec: &JobSpec, tools: &Tools, group: &KillGroup, args: Vec<String>, emit: &dyn Fn(Event)) -> Event {
     for attempt in 1..=2u8 {
         let mut cmd = Command::new(&tools.ytdlp);
-        cmd.args(&args).args(PRINT_ARGS);
+        cmd.args(ffmpeg_download_args(&spec.opts)).args(&args).args(PRINT_ARGS);
         if let Some(dir) = &tools.ffmpeg_dir {
             cmd.arg("--ffmpeg-location").arg(dir);
         }
@@ -293,4 +336,23 @@ pub fn ytdlp_version(path: &Path, group: &KillGroup) -> Option<String> {
     let out = run(group, &mut cmd, Some(Duration::from_secs(30))).ok()??;
     let version = out.stdout.trim().to_string();
     (out.success && !version.is_empty()).then_some(version)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_in_use_by_other_jobs_are_avoided() {
+        let (template, name) = ("%(title)s.%(ext)s", "Z:\\없는 폴더\\Me.mp4");
+        let (first, a) = claim_name(template, name, "mp4");
+        let (second, b) = claim_name(template, name, "mp4");
+        assert_eq!((first.as_str(), second.as_str()), (template, "%(title)s (1).%(ext)s"));
+        // 끝난 작업의 이름은 다시 쓸 수 있고, 다른 작업의 이름은 그대로 잡혀 있다
+        drop(a);
+        let (third, _c) = claim_name(template, name, "mp4");
+        let (fourth, _d) = claim_name(template, name, "mp4");
+        assert_eq!((third.as_str(), fourth.as_str()), (template, "%(title)s (2).%(ext)s"));
+        drop(b);
+    }
 }

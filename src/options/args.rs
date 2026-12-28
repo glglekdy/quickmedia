@@ -137,6 +137,8 @@ pub fn build_args(
             "h264" => sort.push("vcodec:h264".into()),
             "vp9" => sort.push("vcodec:vp9".into()),
             "av1" => sort.push("vcodec:av01".into()),
+            // 자동이면 유튜브가 AV1·VP9 를 준다. MP4 에는 들어가지만 프리미어 프로 등에서 소리만 나온다.
+            _ if opts.container == "mp4" => sort.push("vcodec:h264".into()),
             _ => {}
         }
         match opts.container.as_str() {
@@ -188,6 +190,22 @@ pub fn build_args(
         push(&mut args, &["--download-sections", &format!("*{start}-{end}"), "--force-keyframes-at-cuts"]);
     }
     args
+}
+
+/// yt-dlp 가 ffmpeg 로 받을 때(구간만 받기, 일부 라이브) ffmpeg 에 넘길 인자.
+///
+/// - 진행률: yt-dlp 가 알려 주지 않으므로 ffmpeg 가 stdout 에 `out_time_us=`·`speed=` 줄을 직접 찍게 한다.
+/// - 구간은 정확히 자르려고 다시 인코딩한다. 그대로 두면 CPU 를 다 쓰고 4K 에서 메모리를 5GB 넘게 쓴다.
+///
+/// 같은 옵션은 마지막 것만 쓰이므로 하나로 묶고, 사용자의 고급 옵션이 이기도록 맨 앞에 둔다.
+pub fn ffmpeg_download_args(opts: &DownloadOptions) -> [String; 2] {
+    let mut value = "ffmpeg:-progress pipe:1".to_string();
+    let section = !opts.section_start.is_empty() || !opts.section_end.is_empty();
+    // WEBM 은 x264 를 쓰지 않아 -preset 을 모른다
+    if section && opts.kind == "video" && opts.container != "webm" {
+        value.push_str(" -preset veryfast -crf 20 -threads 4");
+    }
+    ["--downloader-args".into(), value]
 }
 
 /// 고급 옵션 칸을 인자로 나눈다. 따옴표로 묶을 수 있고, Windows 경로의 백슬래시는 그대로 둔다.
@@ -273,14 +291,15 @@ mod tests {
     fn default_args_exact() {
         assert_eq!(args(&DownloadOptions::default()), [
             "-P", "D:/v", "-o", "%(title)s.%(ext)s", "-R", "10", "--no-playlist",
-            "-f", "bv*+ba/b", "-S", "ext:mp4:m4a", "--merge-output-format", "mp4",
+            "-f", "bv*+ba/b", "-S", "vcodec:h264,ext:mp4:m4a", "--merge-output-format", "mp4",
         ]);
     }
 
     #[test]
     fn video_sort() {
         let cases = [
-            (opts(|o| o.quality = "720".into()), "res:720,ext:mp4:m4a", "mp4"),
+            (opts(|o| o.quality = "720".into()), "res:720,vcodec:h264,ext:mp4:m4a", "mp4"),
+            (opts(|o| o.codec = "av1".into()), "vcodec:av01,ext:mp4:m4a", "mp4"),
             (opts(|o| { o.quality = "1080".into(); o.codec = "h264".into() }), "res:1080,vcodec:h264,ext:mp4:m4a", "mp4"),
             (opts(|o| { o.container = "webm".into(); o.codec = "vp9".into() }), "vcodec:vp9,ext:webm:webm", "webm"),
             (opts(|o| { o.container = "mkv".into(); o.codec = "av1".into() }), "vcodec:av01", "mkv"),
@@ -355,6 +374,16 @@ mod tests {
             assert_eq!(after(&a, "--download-sections"), spec);
             assert!(has(&a, "--force-keyframes-at-cuts"));
         }
+    }
+
+    #[test]
+    fn section_encoding_is_light() {
+        let value = |o: &DownloadOptions| ffmpeg_download_args(o)[1].clone();
+        assert_eq!(value(&DownloadOptions::default()), "ffmpeg:-progress pipe:1");
+        assert!(value(&opts(|o| o.section_end = "3:00".into())).ends_with(" -preset veryfast -crf 20 -threads 4"));
+        // x264 를 쓰지 않는 경우
+        assert_eq!(value(&opts(|o| { o.section_end = "3:00".into(); o.container = "webm".into() })), "ffmpeg:-progress pipe:1");
+        assert_eq!(value(&opts(|o| { o.section_end = "3:00".into(); o.kind = "audio".into() })), "ffmpeg:-progress pipe:1");
     }
 
     #[test]

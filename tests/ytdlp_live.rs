@@ -68,6 +68,34 @@ fn single_video_downloads() {
 
 #[test]
 #[ignore]
+fn section_reports_progress() {
+    let dir = folder("section");
+    let events = run(&spec(SHORT, &dir, |o| {
+        o.section_start = "0:02".into();
+        o.section_end = "0:18".into();
+    }));
+    assert!(events.iter().any(|e| matches!(e, Event::Progress(p, _) if *p > 0.0 && *p < 100.0)), "{events:?}");
+    assert!(events.iter().any(|e| matches!(e, Event::Progress(p, _) if *p == 100.0)), "{events:?}");
+    assert!(Path::new(done_path(&events)).is_file());
+}
+
+/// 같은 영상을 함께 받아도 서로 덮어쓰지 않는다.
+#[test]
+#[ignore]
+fn same_video_twice_at_once_keeps_both() {
+    let dir = folder("together");
+    let full = spec(SHORT, &dir, |_| {});
+    let cut = spec(SHORT, &dir, |o| o.section_end = "0:10".into());
+    let (a, b) = std::thread::scope(|s| {
+        let (a, b) = (s.spawn(|| run(&full)), s.spawn(|| run(&cut)));
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    assert_ne!(done_path(&a), done_path(&b));
+    assert!(Path::new(done_path(&a)).is_file() && Path::new(done_path(&b)).is_file());
+}
+
+#[test]
+#[ignore]
 fn korean_folder_and_title() {
     let dir = folder("한글 폴더 🎵");
     let events = run(&spec(KOREAN, &dir, |_| {}));
